@@ -1,5 +1,7 @@
 # Custom Godot Builds
 
+[![Discord](https://img.shields.io/discord/1089846386566111322?label=Discord&logo=discord&logoColor=white&color=5865F2)](https://discord.gg/3bRsXswsfv)
+
 A free web app where users pick engine features from a comprehensive menu and
 download a Godot export template compiled to their exact configuration. The
 server compiles Godot from source with `scons` and **caches every configuration**

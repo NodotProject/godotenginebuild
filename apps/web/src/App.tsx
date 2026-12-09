@@ -438,6 +438,14 @@ export function App() {
             <a href="/terms" className="hover:text-slate-400">
               Terms
             </a>
+            <a
+              href="https://discord.gg/3bRsXswsfv"
+              target="_blank"
+              rel="noopener noreferrer"
+              className="hover:text-slate-400"
+            >
+              Discord
+            </a>
           </nav>
         </footer>
       </div>
