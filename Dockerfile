@@ -149,7 +149,7 @@ RUN pnpm install --frozen-lockfile
 
 # Copy the rest and build the static web bundle (served by the API).
 COPY . .
-RUN pnpm build
+RUN pnpm typecheck && pnpm build
 
 ENV NODE_ENV=production \
     PORT=8787 \

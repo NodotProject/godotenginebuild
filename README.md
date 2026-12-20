@@ -103,9 +103,13 @@ pnpm test         # unit tests for the validation / cache-key / custom.py logic
 Production-style run:
 
 ```bash
+pnpm typecheck    # checks API and web TypeScript sources
 pnpm build        # builds the static web bundle (apps/web/dist)
 pnpm start        # runs the API; it also serves apps/web/dist (SPA fallback) when present
 ```
+
+The API runs its checked-in TypeScript sources directly via `tsx`; it does not
+need a separate transpilation/build script.
 
 The API serves the built web bundle on the same origin, so a single process can
 front the whole app. Put a TLS-terminating reverse proxy (nginx/Caddy/Cloudflare)
