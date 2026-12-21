@@ -107,13 +107,6 @@ api.post("/builds/check", checkLimiter, asyncRoute(async (req, res) => {
 }));
 
 api.post("/builds", buildLimiter, asyncRoute(async (req, res) => {
-  if (buildQuota.exceeded(req)) {
-    res.setHeader("Retry-After", String(buildQuota.retryAfterSeconds(req)));
-    return res.status(429).json({
-      error: `You've reached the build limit of ${config.rateLimit.buildQuota} builds. Please try again later.`,
-    });
-  }
-
   const body = await parseAndValidate(req, res);
   if (!body) return;
 
@@ -121,25 +114,27 @@ api.post("/builds", buildLimiter, asyncRoute(async (req, res) => {
   const base = { cacheKey: plan.cacheKey, cached: false } as const;
   const respond = (job: JobInfo) => res.json({ job });
 
-  if (plan.cached) {
-    countCacheHit();
+  // Recheck after asynchronous host and disk probes. Another request can
+  // enqueue or finish this exact build while we await those checks.
+  const existingJob = (): JobInfo | undefined => {
     const meta = readMeta(plan.cacheKey);
-    return respond({
-      ...base,
-      jobId: `cached-${plan.cacheKey.slice(0, 12)}`,
-      status: "success",
-      cached: true,
-      downloadUrl: makeDownloadUrl(plan.cacheKey),
-      sha256: meta?.sha256,
-      sizeBytes: meta?.sizeBytes,
-    });
-  }
-
-  // This exact build is already in flight: attach to it rather than starting a duplicate.
-  const active = getActiveJob(plan.cacheKey);
-  if (active) {
-    return respond({ ...base, jobId: active.jobId, status: active.status });
-  }
+    if (meta) {
+      countCacheHit();
+      return {
+        ...base,
+        jobId: `cached-${plan.cacheKey.slice(0, 12)}`,
+        status: "success",
+        cached: true,
+        downloadUrl: makeDownloadUrl(plan.cacheKey),
+        sha256: meta.sha256,
+        sizeBytes: meta.sizeBytes,
+      };
+    }
+    const active = getActiveJob(plan.cacheKey);
+    return active && { ...base, jobId: active.jobId, status: active.status };
+  };
+  const existing = existingJob();
+  if (existing) return respond(existing);
 
   // The bundle is all-or-nothing: every offered platform must be buildable here.
   const unavailable: string[] = [];
@@ -163,6 +158,16 @@ api.post("/builds", buildLimiter, asyncRoute(async (req, res) => {
       jobId: "nospace",
       status: "failed",
       error: "The build server is low on disk space. Please try again later.",
+    });
+  }
+
+  const concurrent = existingJob();
+  if (concurrent) return respond(concurrent);
+
+  if (buildQuota.exceeded(req)) {
+    res.setHeader("Retry-After", String(buildQuota.retryAfterSeconds(req)));
+    return res.status(429).json({
+      error: `You've reached the build limit of ${config.rateLimit.buildQuota} builds. Please try again later.`,
     });
   }
 

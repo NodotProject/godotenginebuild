@@ -83,7 +83,7 @@ test("fresh API startup, bundle build, SSE replay, checksum, cache and restart",
     child = spawn(process.execPath, ["--import", "tsx", "src/index.ts"], {
       cwd: path.resolve(import.meta.dirname, ".."),
       env: { ...process.env, PORT: String(port), DATA_ROOT: data, GODOT_REPO: repo, WEB_DIST: path.join(root, "none"),
-        BUILD_PLATFORMS: "linuxbsd,windows,macos", MIN_FREE_DISK_GIB: "0", JOBS_PER_BUILD: "1",
+        BUILD_PLATFORMS: "linuxbsd,windows,macos", MIN_FREE_DISK_GIB: "0", JOBS_PER_BUILD: "1", RATE_LIMIT_BUILD_PER_DAY: "1",
         OSXCROSS_ROOT: cross, PATH: `${bin}:${process.env.PATH}`, BUILD_TIMEOUT_MS: "10000" },
       stdio: ["ignore", "pipe", "pipe"],
     });
@@ -126,11 +126,16 @@ test("fresh API startup, bundle build, SSE replay, checksum, cache and restart",
     assert.equal((await fetch(base + "/health")).status, 200);
     const { result } = await (await post("/builds/check", input)).json();
     assert.equal(result.cached, false);
-    const { job } = await (await post("/builds", input)).json();
-    assert.equal(job.status, "queued", JSON.stringify(job));
+    const requests = await Promise.all(Array.from({ length: 4 }, async () => {
+      const response = await post("/builds", input);
+      assert.equal(response.status, 200);
+      return (await response.json()).job;
+    }));
+    const job = requests.find(item => item.status === "queued");
+    assert.ok(job, JSON.stringify(requests));
     assert.equal(job.cacheKey, result.cacheKey);
-    const { job: duplicate } = await (await post("/builds", input)).json();
-    assert.ok(duplicate.jobId === job.jobId || duplicate.cached);
+    for (const item of requests) assert.equal(item.jobId, job.jobId);
+    assert.equal((await post("/builds", { ...input, options: {} })).status, 429);
     const events = await fetch(base + `/builds/${job.jobId}/events`, { signal: AbortSignal.timeout(15_000) });
     const stream = await events.text();
     assert.match(stream, /fixture build linuxbsd x86_64/);
