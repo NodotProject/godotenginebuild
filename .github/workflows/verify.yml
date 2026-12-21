@@ -1,0 +1,36 @@
+name: Verify build service
+on:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm typecheck
+      - run: pnpm test
+      - run: pnpm build
+
+  docker:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build service image
+        run: docker build -t build-service:test .
+      - name: Check API startup and toolchain readiness
+        run: |
+          docker run -d --name service -p 127.0.0.1:8787:8787 -e MIN_FREE_DISK_GIB=0 build-service:test
+          trap 'docker logs service' EXIT
+          curl --retry 12 --retry-delay 3 --retry-connrefused -fsS http://127.0.0.1:8787/api/health
+          curl --fail-with-body http://127.0.0.1:8787/api/ready
