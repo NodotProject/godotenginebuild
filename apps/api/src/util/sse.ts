@@ -32,6 +32,7 @@ export function openSse(res: Response): SseSink {
     if (!res.writableEnded) res.write(": ping\n\n");
   }, 25_000);
   heartbeat.unref?.();
+  res.on("close", () => clearInterval(heartbeat));
 
   let closed = false;
   return {

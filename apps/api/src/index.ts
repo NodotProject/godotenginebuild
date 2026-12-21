@@ -45,7 +45,7 @@ async function main() {
     const freeGiB = disk ? +(disk.freeBytes / 1024 ** 3).toFixed(1) : null;
     const lowDisk = disk ? disk.freeBytes < config.minFreeDiskGiB * 1024 ** 3 : false;
     const platforms = defs.filter((d) => d.available).map((d) => d.platform);
-    const ready = platforms.length > 0 && !lowDisk;
+    const ready = platforms.length === config.buildPlatforms.length && !lowDisk;
     res.status(ready ? 200 : 503).json({
       ready,
       queue: queueStats(),

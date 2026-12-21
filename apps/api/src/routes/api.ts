@@ -1,5 +1,5 @@
 import fs from "node:fs";
-import { Router, type Request, type Response, type Router as ExpressRouter } from "express";
+import { Router, type Request, type Response, type NextFunction, type RequestHandler, type Router as ExpressRouter } from "express";
 import { z } from "zod";
 import { getCatalog } from "../catalog/catalogService.js";
 import { planBundle, toCheckResult } from "../build/planner.js";
@@ -31,6 +31,11 @@ import {
 
 export const api: ExpressRouter = Router();
 
+// Express 4 does not route rejected promises to error middleware by default.
+function asyncRoute(handler: (req: Request, res: Response) => Promise<unknown>): RequestHandler {
+  return (req, res, next) => { void handler(req, res).catch(next); };
+}
+
 const checkLimiter = rateLimit({
   windowMs: config.rateLimit.windowMs,
   max: config.rateLimit.check,
@@ -56,11 +61,11 @@ const buildRequestSchema = z.object({
   options: z.record(z.union([z.boolean(), z.string()])),
 });
 
-api.get("/versions", async (_req, res) => {
+api.get("/versions", asyncRoute(async (_req, res) => {
   res.json({ versions: await getVersions(), defaultVersion: defaultVersion() });
-});
+}));
 
-api.get("/catalog", async (req, res) => {
+api.get("/catalog", asyncRoute(async (req, res) => {
   const version = String(req.query.version ?? defaultVersion());
   if (!isSupportedVersion(version)) {
     return res.status(400).json({ error: `Unsupported version: ${version}` });
@@ -71,7 +76,7 @@ api.get("/catalog", async (req, res) => {
     log.error("catalog error", err);
     res.status(500).json({ error: "Failed to build catalog" });
   }
-});
+}));
 
 /** Validate a build request body and return the normalized selection. */
 async function parseAndValidate(req: Request, res: Response) {
@@ -94,21 +99,14 @@ async function parseAndValidate(req: Request, res: Response) {
   return { ...body, options: validation.value };
 }
 
-api.post("/builds/check", checkLimiter, async (req, res) => {
+api.post("/builds/check", checkLimiter, asyncRoute(async (req, res) => {
   const body = await parseAndValidate(req, res);
   if (!body) return;
   const plan = await planBundle(body.version, body.options);
   res.json({ result: toCheckResult(plan, body.version) });
-});
+}));
 
-api.post("/builds", buildLimiter, async (req, res) => {
-  if (buildQuota.exceeded(req)) {
-    res.setHeader("Retry-After", String(buildQuota.retryAfterSeconds(req)));
-    return res.status(429).json({
-      error: `You've reached the build limit of ${config.rateLimit.buildQuota} builds. Please try again later.`,
-    });
-  }
-
+api.post("/builds", buildLimiter, asyncRoute(async (req, res) => {
   const body = await parseAndValidate(req, res);
   if (!body) return;
 
@@ -116,25 +114,27 @@ api.post("/builds", buildLimiter, async (req, res) => {
   const base = { cacheKey: plan.cacheKey, cached: false } as const;
   const respond = (job: JobInfo) => res.json({ job });
 
-  if (plan.cached) {
-    countCacheHit();
+  // Recheck after asynchronous host and disk probes. Another request can
+  // enqueue or finish this exact build while we await those checks.
+  const existingJob = (): JobInfo | undefined => {
     const meta = readMeta(plan.cacheKey);
-    return respond({
-      ...base,
-      jobId: `cached-${plan.cacheKey.slice(0, 12)}`,
-      status: "success",
-      cached: true,
-      downloadUrl: makeDownloadUrl(plan.cacheKey),
-      sha256: meta?.sha256,
-      sizeBytes: meta?.sizeBytes,
-    });
-  }
-
-  // This exact build is already in flight: attach to it rather than starting a duplicate.
-  const active = getActiveJob(plan.cacheKey);
-  if (active) {
-    return respond({ ...base, jobId: active.jobId, status: active.status });
-  }
+    if (meta) {
+      countCacheHit();
+      return {
+        ...base,
+        jobId: `cached-${plan.cacheKey.slice(0, 12)}`,
+        status: "success",
+        cached: true,
+        downloadUrl: makeDownloadUrl(plan.cacheKey),
+        sha256: meta.sha256,
+        sizeBytes: meta.sizeBytes,
+      };
+    }
+    const active = getActiveJob(plan.cacheKey);
+    return active && { ...base, jobId: active.jobId, status: active.status };
+  };
+  const existing = existingJob();
+  if (existing) return respond(existing);
 
   // The bundle is all-or-nothing: every offered platform must be buildable here.
   const unavailable: string[] = [];
@@ -161,6 +161,16 @@ api.post("/builds", buildLimiter, async (req, res) => {
     });
   }
 
+  const concurrent = existingJob();
+  if (concurrent) return respond(concurrent);
+
+  if (buildQuota.exceeded(req)) {
+    res.setHeader("Retry-After", String(buildQuota.retryAfterSeconds(req)));
+    return res.status(429).json({
+      error: `You've reached the build limit of ${config.rateLimit.buildQuota} builds. Please try again later.`,
+    });
+  }
+
   // A different build is already running: do nothing rather than queue more work.
   if (hasActiveBuild()) {
     return respond({
@@ -175,13 +185,14 @@ api.post("/builds", buildLimiter, async (req, res) => {
   countBuildSubmitted();
   buildQuota.consume(req);
   respond({ ...base, jobId, status });
-});
+}));
 
-api.get("/builds/:jobId/events", async (req, res) => {
+api.get("/builds/:jobId/events", asyncRoute(async (req, res) => {
   if (sseConnectionsAtCapacity()) {
     return res.status(503).json({ error: "Too many concurrent log streams. Try again shortly." });
   }
   const jobId = req.params.jobId;
+  if (!jobId) return res.status(400).json({ error: "Missing job id" });
   const headerId = req.header("last-event-id");
   const queryId = req.query.lastSeq;
   const lastEventId =
@@ -228,7 +239,7 @@ api.get("/builds/:jobId/events", async (req, res) => {
 
   sink.send("error", { error: "Unknown job" });
   sink.close();
-});
+}));
 
 api.get("/builds/:jobId", (req, res) => {
   const rec = getJobInfo(req.params.jobId);
@@ -256,6 +267,12 @@ api.get("/builds/:cacheKey/download", downloadLimiter, (req, res) => {
   countDownload();
   res.setHeader("X-Checksum-Sha256", meta.sha256);
   res.download(paths.buildArtifact(cacheKey), meta.artifactFilename);
+});
+
+api.use((err: unknown, _req: Request, res: Response, next: NextFunction) => {
+  log.error("API request failed", err);
+  if (res.headersSent) { next(err); return; }
+  res.status(500).json({ error: "Build service request failed" });
 });
 
 async function streamDiskLog(
